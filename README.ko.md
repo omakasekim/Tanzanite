@@ -1,0 +1,41 @@
+# Tanzanite
+
+증명 인증서 방출기를 갖춘 CDCL SAT 솔버 (CDCL SAT Solver with Proof Certificate Emitter)
+
+2-Watched-Literals (2WL), VSIDS 브랜칭, 비연대기적 백점핑(non-chronological backjumping) 및 기계적으로 검증 가능한 DRUP/DRAT UNSAT 증명 로그 방출 기능을 갖춘 고성능 갈등 주도 절 학습(Conflict-Driven Clause Learning, CDCL) 불리언 충족 가능성(SAT) 솔버로, Zig로 작성되었습니다.
+
+[English Documentation](README.md)
+
+## 아키텍처
+
+- 갈등 주도 절 학습 (CDCL): 현대적인 1-UIP (First Unique Implication Point) 갈등 그래프 순회를 적용하여 강력한 단언 절(asserting clause)을 도출합니다.
+- Two-Watched-Literals (2WL): 절마다 참/거짓이 확정되지 않은 리터럴 2개만을 감시하는 효율적인 불리언 제약 전파(BCP)로 역추적 시 불필요한 절 검사를 배제합니다.
+- DRUP 증명 인증서: 충족 불가능(UNSAT) 판정 시 독립적으로 검증 가능한 DRUP (Delete Reverse Unit Propagation) 증명 로그를 기계적으로 생성합니다.
+- VSIDS 분기 휴리스틱: Variable State Independent Decaying Sum 알고리즘을 통해 갈등 빈도를 추적하여 활성 탐색 영역의 우선순위를 동적으로 결정합니다.
+- 평탄 연속 메모리 레이아웃: 캐시 친화적인 벡터 구조를 채택하여 내부 전파 루프 동안 L1 데이터 캐시 지역성을 극대화합니다.
+
+## DIMACS 표준 준수
+
+Tanzanite는 국제 SAT 경진대회의 표준 DIMACS CNF 규격을 준수합니다:
+
+```
+c Sample DIMACS CNF
+p cnf 3 3
+1 2 0
+-1 3 0
+-2 -3 0
+```
+
+## 빌드 및 테스트
+
+```bash
+# 단위 테스트 실행
+zig build test
+
+# 릴리스 바이너리 및 공유 라이브러리 컴파일
+zig build -Doptimize=ReleaseFast
+```
+
+## 라이선스
+
+MIT License - Copyright (c) 2026 Jeong Hoon Kim
