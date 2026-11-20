@@ -36,6 +36,15 @@ zig build test
 zig build -Doptimize=ReleaseFast
 ```
 
+## 0.2.0 변경 사항
+
+- 0.1.0의 갈등 분석은 갈등 절의 부정을 학습하여 충족 가능한 식을 UNSAT으로 잘못 판정할 수 있었습니다. 0.2.0은 실제 1-UIP 학습, 재귀적 절 최소화, 힙 기반 VSIDS, 위상 저장, Luby 재시작, LBD 기반 학습 절 삭제(DRUP `d` 줄로 기록)를 구현합니다.
+- 내장 DRUP 증명 검사기: `tanzanite check php6.cnf proof.drup` 및 `tanzanite solve php6.cnf --drup proof.drup --verify`. 실패 시 실패 종류와 증명 줄 번호를 보고합니다.
+- `solve`와 `check`의 `--json` 출력, `--max-conflicts` 예산(`s UNKNOWN`), `-`를 통한 표준 입력, SAT 경진대회 종료 코드(SAT 10, UNSAT 20).
+- `gen` 하위 명령: 비둘기집(`gen php 6`), 무작위 k-SAT(`gen random 100 426 --seed 7`), 패리티 체인(`gen parity 32 --unsat`).
+- DIMACS 입력 강화: 줄 번호가 포함된 오류, 헤더 검증, `%` 종료 줄, 변수 수 상한, `--strict` 모드.
+- 새 C-ABI 함수: `tanzanite_solve_limited`, `tanzanite_value`, `tanzanite_num_vars`, `tanzanite_set_proof_logging`, `tanzanite_proof`, `tanzanite_version`. 기존 네 함수의 이름과 시그니처는 그대로입니다.
+
 ## 라이선스
 
 MIT License - Copyright (c) 2026 Jeong Hoon Kim

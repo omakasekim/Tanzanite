@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-11-20
+
+### Fixed
+- Conflict analysis learned the negation of the conflict clause, which is not implied by the formula; satisfiable formulas (for example a 20-variable random 3-SAT instance now kept as a regression fixture) were reported as UNSAT and the emitted DRUP proofs were invalid.
+- The shared library used the C allocator without linking libc and failed to build on Linux.
+- Results and errors were printed to stderr and the process always exited with status 0.
+- `--drup` without a path, unknown options and unreadable files are now reported as usage errors.
+
+### Added
+- Sound CDCL core: first-UIP learning with recursive clause minimization, blocker literals in the watch lists, heap-based VSIDS with decay and rescaling, phase saving, Luby restarts, LBD-ranked learned clause deletion logged as DRUP `d` lines, duplicate-literal and tautology normalization, on-demand variable growth and incremental clause addition after a solve.
+- Forward DRUP proof checker: `tanzanite check <cnf> <proof>` and `solve --verify`, reporting the failing proof line.
+- `--json` output for `solve` and `check`, `--max-conflicts` budget (`s UNKNOWN`), stdin input via `-`, SAT competition exit codes (10 SAT, 20 UNSAT).
+- `gen` subcommand for pigeonhole, uniform random k-SAT and parity chain instances.
+- Hardened DIMACS reader: line-numbered errors, header validation, `%` terminator, variable limit, rejection of -2147483648, and a `--strict` mode for undeclared variables, clause count mismatch, missing header and unterminated clauses.
+- C-ABI exports `tanzanite_solve_limited`, `tanzanite_value`, `tanzanite_num_vars`, `tanzanite_set_proof_logging`, `tanzanite_proof` and `tanzanite_version`; the four existing exports keep their names and signatures.
+- Tests: brute-force differential testing on 600 random formulas with model and proof checks, pigeonhole and parity refutations, corrupted-proof rejection, DIMACS fuzzing with round trips, and a C-ABI round trip.
+- CI: replaced the non-existent setup-zig pin and added an end-to-end solve and proof-check step.
+
 ## 0.1.0 - 2026-11-08
 
 ### Added
