@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-12-20
+
+### Added
+- `tanzanite auth-check <spec|-> [--steps N] [--json]`: asks whether a login state machine can reach an ALLOW state within N steps without a step that proves identity, and prints a shortest such path. Exit code 10 for a bypass, 0 when none exists within the bound, 2 for a bad spec. The state machine is written by hand; it is not extracted from a program.
+- Tests: comparison with a plain graph search on 2,000 random machines.
+
 ## [0.2.0] - 2026-11-20
 
 ### Fixed

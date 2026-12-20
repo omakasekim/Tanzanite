@@ -5,8 +5,9 @@ pub const drup = @import("drup.zig");
 pub const solver = @import("solver.zig");
 pub const checker = @import("checker.zig");
 pub const gen = @import("gen.zig");
+pub const auth_contract = @import("auth_contract.zig");
 
-pub const version = "0.2.0";
+pub const version = "0.3.0";
 
 /// Exit codes follow the SAT competition convention for verdicts.
 const exit_sat: u8 = 10;
@@ -59,6 +60,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (eql(first, "solve")) return cmdSolve(cli, args[1..]);
     if (eql(first, "check")) return cmdCheck(cli, args[1..]);
     if (eql(first, "gen")) return cmdGen(cli, args[1..]);
+    if (eql(first, "auth-check")) return cmdAuthCheck(cli, args[1..]);
     // Backward compatible form: `tanzanite <file.cnf> [options]`.
     return cmdSolve(cli, args);
 }
@@ -77,6 +79,8 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  tanzanite gen php <holes>                  Pigeonhole PHP(holes+1, holes)
         \\  tanzanite gen random <vars> <clauses> [--k K] [--seed S]
         \\  tanzanite gen parity <n> [--unsat]         XOR chain (UNSAT with --unsat)
+        \\  tanzanite auth-check <spec|-> [--steps N] [--json]
+        \\                                             Verify ALLOW requires explicit proof
         \\
         \\Solve options:
         \\  --drup <file.drup>      Write the DRUP proof certificate on UNSAT
@@ -782,4 +786,124 @@ test "C-ABI round trip" {
     try std.testing.expect(std.mem.endsWith(u8, p[0..len], "0\n"));
     try std.testing.expectEqual(@as(i32, -1), tanzanite_solve(null));
     try std.testing.expectEqualStrings(version, std.mem.span(tanzanite_version()));
+}
+
+fn cmdAuthCheck(cli: Cli, args: []const []const u8) !u8 {
+    var path: ?[]const u8 = null;
+    var max_steps: u32 = 8;
+    var json_mode = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (eql(a, "--json")) {
+            json_mode = true;
+        } else if (eql(a, "--steps")) {
+            i += 1;
+            if (i >= args.len) {
+                try cli.err.writeAll("auth-check: --steps requires an integer\n");
+                return exit_usage;
+            }
+            max_steps = std.fmt.parseInt(u32, args[i], 10) catch {
+                try cli.err.writeAll("auth-check: invalid --steps value\n");
+                return exit_usage;
+            };
+        } else if (path == null) {
+            path = a;
+        } else {
+            try cli.err.print("auth-check: unexpected argument '{s}'\n", .{a});
+            return exit_usage;
+        }
+    }
+    const spec_path = path orelse {
+        try cli.err.writeAll("usage: tanzanite auth-check <spec|-> [--steps N] [--json]\n");
+        return exit_usage;
+    };
+
+    const raw = readInput(cli, spec_path) catch |err| {
+        try cli.err.print("auth-check: cannot read '{s}': {s}\n", .{ spec_path, @errorName(err) });
+        return exit_usage;
+    };
+    defer cli.gpa.free(raw);
+
+    var num_states: u32 = 0;
+    var init_state: u32 = 0;
+    var allow: std.ArrayList(u32) = .empty;
+    defer allow.deinit(cli.gpa);
+    var transitions: std.ArrayList(auth_contract.Transition) = .empty;
+    defer transitions.deinit(cli.gpa);
+
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var tok = std.mem.tokenizeAny(u8, line, " \t");
+        const kw = tok.next() orelse continue;
+        if (eql(kw, "states")) {
+            const v = tok.next() orelse return exit_usage;
+            num_states = std.fmt.parseInt(u32, v, 10) catch return exit_usage;
+        } else if (eql(kw, "init")) {
+            const v = tok.next() orelse return exit_usage;
+            init_state = std.fmt.parseInt(u32, v, 10) catch return exit_usage;
+        } else if (eql(kw, "allow")) {
+            while (tok.next()) |v| {
+                const st = std.fmt.parseInt(u32, v, 10) catch return exit_usage;
+                try allow.append(cli.gpa, st);
+            }
+        } else if (eql(kw, "edge")) {
+            const fs = tok.next() orelse return exit_usage;
+            const ts = tok.next() orelse return exit_usage;
+            const flag = tok.next();
+            const from = std.fmt.parseInt(u32, fs, 10) catch return exit_usage;
+            const to = std.fmt.parseInt(u32, ts, 10) catch return exit_usage;
+            if (flag) |fl| {
+                if (!eql(fl, "proof")) {
+                    try cli.err.print("auth-check: unknown edge flag '{s}' (only 'proof' is allowed)\n", .{fl});
+                    return exit_usage;
+                }
+            }
+            const proof = flag != null;
+            try transitions.append(cli.gpa, .{ .from = from, .to = to, .establishes_proof = proof });
+        } else {
+            try cli.err.print("auth-check: unknown directive '{s}'\n", .{kw});
+            return exit_usage;
+        }
+    }
+
+    if (num_states == 0) {
+        try cli.err.writeAll("auth-check: spec must define 'states <N>'\n");
+        return exit_usage;
+    }
+
+    var report = auth_contract.verifyAuthContract(cli.gpa, .{
+        .num_states = num_states,
+        .initial_state = init_state,
+        .allow_states = allow.items,
+        .transitions = transitions.items,
+    }, max_steps) catch |err| switch (err) {
+        error.StateOutOfRange => {
+            try cli.err.print("auth-check: a state number is outside 0..{d}\n", .{num_states - 1});
+            return exit_usage;
+        },
+        else => return err,
+    };
+    defer report.deinit(cli.gpa);
+
+    if (json_mode) {
+        try cli.out.print("{{\"holds\":{},\"max_steps\":{d},\"counterexample\":[", .{ report.holds, max_steps });
+        for (report.counterexample, 0..) |st, idx| {
+            if (idx > 0) try cli.out.writeByte(',');
+            try cli.out.print("{d}", .{st});
+        }
+        try cli.out.writeAll("]}\n");
+    } else if (report.holds) {
+        try cli.out.print("HOLDS (no unverified path to ALLOW within {d} steps)\n", .{max_steps});
+    } else {
+        try cli.out.writeAll("BYPASS trace: ");
+        for (report.counterexample, 0..) |st, idx| {
+            if (idx > 0) try cli.out.writeAll(" -> ");
+            try cli.out.print("{d}", .{st});
+        }
+        try cli.out.writeByte('\n');
+    }
+    return if (report.holds) 0 else exit_sat;
 }

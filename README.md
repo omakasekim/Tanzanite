@@ -123,6 +123,26 @@ tanzanite gen random 100 426 --seed 7      # uniform random 3-SAT (--k sets the 
 tanzanite gen parity 32 --unsat | tanzanite - --verify
 ```
 
+### Login state machines
+
+`auth-check` asks whether ALLOW can be reached without proving identity:
+
+```bash
+cat > login.txt <<'EOF'
+# 0 start, 1 password checked, 2 empty password, 3 session granted
+states 4
+init 0
+allow 3
+edge 0 1 proof
+edge 1 3
+edge 0 2
+edge 2 3
+EOF
+tanzanite auth-check login.txt --steps 8   # BYPASS trace: 0 -> 2 -> 3
+```
+
+You write the state machine yourself, so the answer is only as good as that description. `HOLDS` covers paths of up to `--steps` transitions (default 8). Exit codes: 10 bypass, 0 none within the bound, 2 bad spec.
+
 ## C-ABI Export Symbols
 
 ```c
