@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-12-22
+
+### Changed
+- Clause storage moved from one heap allocation per clause (plus a separate clause table) to a single contiguous arena of 32-bit words: `[header, lbd, activity, literals...]`, with clause references being arena offsets. Propagation now reaches a clause's literals with one load instead of two dependent ones. Reasons are 32-bit references instead of `?usize`. Watchers keep their blocker literals (present since 0.2.0).
+- Learned-clause deletion marks clauses in place; the arena is compacted once deleted clauses fill half of it, rewriting watch lists and reasons.
+- `gen php 9` (ReleaseFast, Apple Silicon, proof written to a file): CPU time about 15.2-16.8 s -> 9.6-10.0 s. The search is identical: 148,803 conflicts in both, the same learned clauses in the same order, and the same deletion sets (only the order of `d` lines inside one reduction can differ). The proof still checks.
+
+### Added
+- `Solver.checkInvariants` (arena walk, watcher and reason consistency) and tests that run it across reductions, compactions and budgeted resumes.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

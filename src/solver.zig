@@ -16,16 +16,20 @@ pub const Outcome = enum {
     unknown,
 };
 
-pub const Clause = struct {
-    lits: []Lit,
-    learnt: bool,
-    lbd: u32 = 0,
-    activity: f32 = 0,
-    deleted: bool = false,
-};
+/// Clause reference: offset of the clause header in `Solver.arena`.
+pub const CRef = u32;
+const no_reason: CRef = std.math.maxInt(CRef);
+
+/// Clauses live back to back in one arena of 32-bit words:
+/// `[header, lbd, activity, lit0, lit1, ...]`. The header holds the size in
+/// its upper bits and the learnt/deleted flags in the low two bits.
+const hdr_words = 3;
+const flag_learnt: u32 = 1;
+const flag_deleted: u32 = 2;
+const max_clause_size: usize = (1 << 30) - 1;
 
 const Watcher = struct {
-    cref: u32,
+    cref: CRef,
     /// A literal of the clause other than the watched one. If it is true the
     /// clause is satisfied and need not be visited.
     blocker: Lit,
@@ -47,17 +51,19 @@ pub const Stats = struct {
 pub const Solver = struct {
     allocator: std.mem.Allocator,
     num_vars: u32,
-    /// Clause arena. Indices are stable clause references; slots of deleted
-    /// learned clauses are recycled through `free_slots`.
-    clauses: std.ArrayList(Clause) = .empty,
-    free_slots: std.ArrayList(u32) = .empty,
+    /// Clause arena (see `CRef`). Deleted clauses stay in place until
+    /// `collectGarbage` compacts the arena and rewrites every reference.
+    arena: std.ArrayList(Lit) = .empty,
+    wasted: usize = 0,
+    /// Number of arena compactions so far.
+    gc_runs: u64 = 0,
     num_original: usize = 0,
     num_learnts: usize = 0,
 
     // Per-variable state, indexed 1..num_vars (index 0 unused).
     assigns: []i8, // 0 = Undef, 1 = True, -1 = False
     levels: []u32,
-    reasons: []?usize,
+    reasons: []CRef, // `no_reason` for decisions, units and unassigned variables
     activity: []f64,
     polarity: []bool, // saved phase: true = positive
     seen: []bool,
@@ -116,11 +122,7 @@ pub const Solver = struct {
 
     pub fn deinit(self: *Solver) void {
         const a = self.allocator;
-        for (self.clauses.items) |c| {
-            if (!c.deleted) a.free(c.lits);
-        }
-        self.clauses.deinit(a);
-        self.free_slots.deinit(a);
+        self.arena.deinit(a);
         for (self.watches) |*w| w.deinit(a);
         a.free(self.watches);
         a.free(self.assigns);
@@ -159,7 +161,7 @@ pub const Solver = struct {
 
         self.assigns = try growSlice(a, i8, self.assigns, total, 0);
         self.levels = try growSlice(a, u32, self.levels, total, 0);
-        self.reasons = try growSlice(a, ?usize, self.reasons, total, null);
+        self.reasons = try growSlice(a, CRef, self.reasons, total, no_reason);
         self.activity = try growSlice(a, f64, self.activity, total, 0);
         self.polarity = try growSlice(a, bool, self.polarity, total, false);
         self.seen = try growSlice(a, bool, self.seen, total, false);
@@ -278,12 +280,49 @@ pub const Solver = struct {
         if (pos >= 0) self.heapUp(@intCast(pos));
     }
 
-    fn claBump(self: *Solver, cref: usize) void {
-        const c = &self.clauses.items[cref];
-        c.activity += @floatCast(self.cla_inc);
-        if (c.activity > 1e20) {
-            for (self.clauses.items) |*cl| {
-                if (cl.learnt and !cl.deleted) cl.activity *= 1e-20;
+    // ------------------------------------------------------- clause arena
+
+    inline fn header(self: *const Solver, cref: CRef) u32 {
+        return @bitCast(self.arena.items[cref]);
+    }
+
+    inline fn clauseSize(self: *const Solver, cref: CRef) usize {
+        return self.header(cref) >> 2;
+    }
+
+    inline fn isLearnt(self: *const Solver, cref: CRef) bool {
+        return self.header(cref) & flag_learnt != 0;
+    }
+
+    inline fn isDeleted(self: *const Solver, cref: CRef) bool {
+        return self.header(cref) & flag_deleted != 0;
+    }
+
+    /// Literals of a clause. Invalidated by anything that grows the arena.
+    pub inline fn clauseLits(self: *const Solver, cref: CRef) []Lit {
+        return self.arena.items[cref + hdr_words ..][0..self.clauseSize(cref)];
+    }
+
+    inline fn clauseLbd(self: *const Solver, cref: CRef) u32 {
+        return @bitCast(self.arena.items[cref + 1]);
+    }
+
+    inline fn activityPtr(self: *Solver, cref: CRef) *f32 {
+        return @ptrCast(&self.arena.items[cref + 2]);
+    }
+
+    /// Next clause after `cref` when walking the arena.
+    inline fn nextClause(self: *const Solver, cref: CRef) CRef {
+        return @intCast(cref + hdr_words + self.clauseSize(cref));
+    }
+
+    fn claBump(self: *Solver, cref: CRef) void {
+        const act = self.activityPtr(cref);
+        act.* += @floatCast(self.cla_inc);
+        if (act.* > 1e20) {
+            var c: CRef = 0;
+            while (c < self.arena.items.len) : (c = self.nextClause(c)) {
+                if (self.isLearnt(c) and !self.isDeleted(c)) self.activityPtr(c).* *= 1e-20;
             }
             self.cla_inc *= 1e-20;
         }
@@ -291,29 +330,89 @@ pub const Solver = struct {
 
     // ------------------------------------------------------------- clauses
 
-    fn allocClause(self: *Solver, lits: []const Lit, learnt: bool, lbd: u32) !u32 {
+    fn allocClause(self: *Solver, lits: []const Lit, learnt: bool, lbd: u32) !CRef {
         const a = self.allocator;
-        const copy = try a.dupe(Lit, lits);
-        errdefer a.free(copy);
-        const clause = Clause{ .lits = copy, .learnt = learnt, .lbd = lbd };
-        var cref: u32 = undefined;
-        if (self.free_slots.pop()) |slot| {
-            cref = slot;
-            self.clauses.items[slot] = clause;
-        } else {
-            if (self.clauses.items.len >= std.math.maxInt(u32)) return error.OutOfMemory;
-            cref = @intCast(self.clauses.items.len);
-            try self.clauses.append(a, clause);
-        }
-        errdefer {
-            self.clauses.items[cref].deleted = true;
-            self.free_slots.append(a, cref) catch {};
-        }
-        try self.watches[toLitIdx(copy[0])].append(a, .{ .cref = cref, .blocker = copy[1] });
-        errdefer _ = self.watches[toLitIdx(copy[0])].pop();
-        try self.watches[toLitIdx(copy[1])].append(a, .{ .cref = cref, .blocker = copy[0] });
+        if (lits.len > max_clause_size) return error.OutOfMemory;
+        const words = hdr_words + lits.len;
+        if (self.arena.items.len + words >= no_reason) return error.OutOfMemory;
+        try self.watches[toLitIdx(lits[0])].ensureUnusedCapacity(a, 1);
+        try self.watches[toLitIdx(lits[1])].ensureUnusedCapacity(a, 1);
+        try self.arena.ensureUnusedCapacity(a, words);
+        const cref: CRef = @intCast(self.arena.items.len);
+        const hdr: u32 = (@as(u32, @intCast(lits.len)) << 2) | (if (learnt) flag_learnt else 0);
+        self.arena.appendAssumeCapacity(@bitCast(hdr));
+        self.arena.appendAssumeCapacity(@bitCast(lbd));
+        self.arena.appendAssumeCapacity(@bitCast(@as(f32, 0)));
+        self.arena.appendSliceAssumeCapacity(lits);
+        self.watches[toLitIdx(lits[0])].appendAssumeCapacity(.{ .cref = cref, .blocker = lits[1] });
+        self.watches[toLitIdx(lits[1])].appendAssumeCapacity(.{ .cref = cref, .blocker = lits[0] });
         if (learnt) self.num_learnts += 1 else self.num_original += 1;
         return cref;
+    }
+
+    /// Compacts the arena, dropping deleted clauses, and rewrites the clause
+    /// references held by watch lists and reasons. Clause order is kept.
+    fn collectGarbage(self: *Solver) !void {
+        const a = self.allocator;
+        var fresh: std.ArrayList(Lit) = .empty;
+        try fresh.ensureTotalCapacity(a, self.arena.items.len - self.wasted);
+        // Copy live clauses and leave the new reference in the old lbd word.
+        var c: CRef = 0;
+        while (c < self.arena.items.len) {
+            const next = self.nextClause(c);
+            if (!self.isDeleted(c)) {
+                const to: CRef = @intCast(fresh.items.len);
+                fresh.appendSliceAssumeCapacity(self.arena.items[c..next]);
+                self.arena.items[c + 1] = @bitCast(to);
+            }
+            c = next;
+        }
+        for (self.watches) |*ws| {
+            for (ws.items) |*w| w.cref = @bitCast(self.arena.items[w.cref + 1]);
+        }
+        for (self.trail.items) |lit| {
+            const r = &self.reasons[varOf(lit)];
+            if (r.* != no_reason) r.* = @bitCast(self.arena.items[r.* + 1]);
+        }
+        self.arena.deinit(a);
+        self.arena = fresh;
+        self.wasted = 0;
+        self.gc_runs += 1;
+    }
+
+    /// Test helper: every watcher names a live clause whose first or second
+    /// literal is the watched one, every live clause is watched twice, and
+    /// every reason is a live clause starting with the implied literal.
+    pub fn checkInvariants(self: *const Solver) !void {
+        var live: usize = 0;
+        var learnts: usize = 0;
+        var wasted: usize = 0;
+        var c: CRef = 0;
+        while (c < self.arena.items.len) : (c = self.nextClause(c)) {
+            if (self.isDeleted(c)) {
+                wasted += hdr_words + self.clauseSize(c);
+                continue;
+            }
+            live += 1;
+            if (self.isLearnt(c)) learnts += 1;
+        }
+        if (c != self.arena.items.len or wasted != self.wasted) return error.ArenaCorrupt;
+        if (learnts != self.num_learnts or live != self.num_learnts + self.num_original) return error.ArenaCorrupt;
+        var watchers: usize = 0;
+        for (self.watches, 0..) |ws, idx| {
+            for (ws.items) |w| {
+                if (w.cref >= self.arena.items.len or self.isDeleted(w.cref)) return error.ArenaCorrupt;
+                const lits = self.clauseLits(w.cref);
+                if (toLitIdx(lits[0]) != idx and toLitIdx(lits[1]) != idx) return error.ArenaCorrupt;
+                watchers += 1;
+            }
+        }
+        if (watchers != 2 * live) return error.ArenaCorrupt;
+        for (self.trail.items) |lit| {
+            const r = self.reasons[varOf(lit)];
+            if (r == no_reason) continue;
+            if (self.isDeleted(r) or self.clauseLits(r)[0] != lit) return error.ArenaCorrupt;
+        }
     }
 
     /// Add a clause. Returns false when the clause set became unsatisfiable
@@ -367,7 +466,7 @@ pub const Solver = struct {
                 return false;
             },
             1 => {
-                self.assignLit(buf.items[0], null);
+                self.assignLit(buf.items[0], no_reason);
                 if (try self.propagate() != null) {
                     self.ok = false;
                     try self.drup_emitter.emitEmptyClause();
@@ -389,7 +488,7 @@ pub const Solver = struct {
         return a < b;
     }
 
-    fn assignLit(self: *Solver, lit: Lit, reason: ?usize) void {
+    fn assignLit(self: *Solver, lit: Lit, reason: CRef) void {
         const v = varOf(lit);
         self.assigns[v] = if (lit > 0) 1 else -1;
         self.levels[v] = self.decisionLevel();
@@ -417,7 +516,7 @@ pub const Solver = struct {
                     j += 1;
                     continue;
                 }
-                const lits = self.clauses.items[w.cref].lits;
+                const lits = self.clauseLits(w.cref);
                 if (lits[0] == false_lit) {
                     lits[0] = lits[1];
                     lits[1] = false_lit;
@@ -478,7 +577,7 @@ pub const Solver = struct {
             const lit = self.trail.items[idx];
             const v = varOf(lit);
             self.assigns[v] = 0;
-            self.reasons[v] = null;
+            self.reasons[v] = no_reason;
             self.polarity[v] = lit > 0;
             self.heapInsert(@intCast(v));
         }
@@ -505,14 +604,13 @@ pub const Solver = struct {
         var path_count: usize = 0;
         var p: ?Lit = null;
         var index = self.trail.items.len;
-        var cref: usize = conflict;
+        var cref: CRef = @intCast(conflict);
         const dl = self.decisionLevel();
 
         while (true) {
-            const c = &self.clauses.items[cref];
-            if (c.learnt) self.claBump(cref);
+            if (self.isLearnt(cref)) self.claBump(cref);
             const start: usize = if (p == null) 0 else 1;
-            for (c.lits[start..]) |q| {
+            for (self.clauseLits(cref)[start..]) |q| {
                 const v = varOf(q);
                 if (!self.seen[v] and self.levels[v] > 0) {
                     self.varBump(v);
@@ -534,7 +632,7 @@ pub const Solver = struct {
             self.seen[varOf(lit)] = false;
             path_count -= 1;
             if (path_count == 0) break;
-            cref = self.reasons[varOf(lit)].?;
+            cref = self.reasons[varOf(lit)];
         }
         out.items[0] = -p.?;
 
@@ -548,7 +646,7 @@ pub const Solver = struct {
         var j: usize = 1;
         for (1..out.items.len) |i| {
             const l = out.items[i];
-            if (self.reasons[varOf(l)] == null or !(try self.litRedundant(l, abstract))) {
+            if (self.reasons[varOf(l)] == no_reason or !(try self.litRedundant(l, abstract))) {
                 out.items[j] = l;
                 j += 1;
             }
@@ -573,11 +671,11 @@ pub const Solver = struct {
         try stack.append(a, p);
         const top = self.analyze_toclear.items.len;
         while (stack.pop()) |q| {
-            const c = self.clauses.items[self.reasons[varOf(q)].?].lits;
+            const c = self.clauseLits(self.reasons[varOf(q)]);
             for (c[1..]) |l| {
                 const v = varOf(l);
                 if (self.seen[v] or self.levels[v] == 0) continue;
-                if (self.reasons[v] != null and (self.abstractLevel(v) & abstract) != 0) {
+                if (self.reasons[v] != no_reason and (self.abstractLevel(v) & abstract) != 0) {
                     self.seen[v] = true;
                     try stack.append(a, l);
                     try self.analyze_toclear.append(a, l);
@@ -604,19 +702,18 @@ pub const Solver = struct {
         return n;
     }
 
-    fn isLocked(self: *const Solver, cref: usize) bool {
-        const c = self.clauses.items[cref];
-        const v = varOf(c.lits[0]);
-        return self.reasons[v] == cref and self.litValue(c.lits[0]) == 1;
+    fn isLocked(self: *const Solver, cref: CRef) bool {
+        const first = self.clauseLits(cref)[0];
+        return self.reasons[varOf(first)] == cref and self.litValue(first) == 1;
     }
 
     const ReduceCtx = struct {
-        clauses: []const Clause,
-        fn worse(ctx: ReduceCtx, a: u32, b: u32) bool {
-            const ca = ctx.clauses[a];
-            const cb = ctx.clauses[b];
-            if (ca.lbd != cb.lbd) return ca.lbd > cb.lbd;
-            return ca.activity < cb.activity;
+        solver: *Solver,
+        fn worse(ctx: ReduceCtx, a: CRef, b: CRef) bool {
+            const la = ctx.solver.clauseLbd(a);
+            const lb = ctx.solver.clauseLbd(b);
+            if (la != lb) return la > lb;
+            return ctx.solver.activityPtr(a).* < ctx.solver.activityPtr(b).*;
         }
     };
 
@@ -625,20 +722,22 @@ pub const Solver = struct {
     /// that are currently reasons are kept. Deletions are logged to DRUP.
     fn reduceDb(self: *Solver) !void {
         const a = self.allocator;
-        var cands: std.ArrayList(u32) = .empty;
+        var cands: std.ArrayList(CRef) = .empty;
         defer cands.deinit(a);
-        for (self.clauses.items, 0..) |c, i| {
-            if (c.learnt and !c.deleted) try cands.append(a, @intCast(i));
+        try cands.ensureTotalCapacity(a, self.num_learnts);
+        var c: CRef = 0;
+        while (c < self.arena.items.len) : (c = self.nextClause(c)) {
+            if (self.isLearnt(c) and !self.isDeleted(c)) try cands.append(a, c);
         }
-        std.mem.sortUnstable(u32, cands.items, ReduceCtx{ .clauses = self.clauses.items }, ReduceCtx.worse);
+        std.mem.sortUnstable(CRef, cands.items, ReduceCtx{ .solver = self }, ReduceCtx.worse);
 
         const limit = cands.items.len / 2;
         var removed: usize = 0;
         for (cands.items[0..limit]) |cref| {
-            const c = &self.clauses.items[cref];
-            if (c.lbd <= 2 or c.lits.len <= 2 or self.isLocked(cref)) continue;
-            try self.drup_emitter.emitDeletion(c.lits);
-            c.deleted = true;
+            if (self.clauseLbd(cref) <= 2 or self.clauseSize(cref) <= 2 or self.isLocked(cref)) continue;
+            try self.drup_emitter.emitDeletion(self.clauseLits(cref));
+            self.arena.items[cref] = @bitCast(self.header(cref) | flag_deleted);
+            self.wasted += hdr_words + self.clauseSize(cref);
             removed += 1;
         }
         if (removed == 0) return;
@@ -646,21 +745,14 @@ pub const Solver = struct {
         for (self.watches) |*ws| {
             var j: usize = 0;
             for (ws.items) |w| {
-                if (!self.clauses.items[w.cref].deleted) {
+                if (!self.isDeleted(w.cref)) {
                     ws.items[j] = w;
                     j += 1;
                 }
             }
             ws.shrinkRetainingCapacity(j);
         }
-        try self.free_slots.ensureUnusedCapacity(a, removed);
-        for (cands.items[0..limit]) |cref| {
-            const c = &self.clauses.items[cref];
-            if (!c.deleted or c.lits.len == 0) continue;
-            a.free(c.lits);
-            c.lits = &.{};
-            self.free_slots.appendAssumeCapacity(cref);
-        }
+        if (self.wasted * 2 > self.arena.items.len) try self.collectGarbage();
         self.num_learnts -= removed;
         self.stats.deleted_clauses += removed;
         self.stats.reductions += 1;
@@ -711,7 +803,7 @@ pub const Solver = struct {
                 self.stats.learned_literals += learnt.len;
                 if (learnt.len == 1) {
                     self.stats.learned_units += 1;
-                    self.assignLit(learnt[0], null);
+                    self.assignLit(learnt[0], no_reason);
                 } else {
                     const lbd = self.computeLbd(learnt);
                     const cref = try self.allocClause(learnt, true, lbd);
@@ -743,7 +835,7 @@ pub const Solver = struct {
                 };
                 self.stats.decisions += 1;
                 self.trail_lim.appendAssumeCapacity(self.trail.items.len);
-                self.assignLit(next, null);
+                self.assignLit(next, no_reason);
             }
         }
     }
@@ -854,7 +946,7 @@ test "input normalization: duplicates, tautologies, empty clause, growth" {
     try std.testing.expect(try s.addClause(&.{ 3, -3 })); // tautology dropped
     try std.testing.expectEqual(@as(u32, 7), s.num_vars);
     try std.testing.expectEqual(@as(usize, 1), s.num_original);
-    try std.testing.expectEqualSlices(Lit, &.{ 5, -7 }, s.clauses.items[0].lits);
+    try std.testing.expectEqualSlices(Lit, &.{ 5, -7 }, s.clauseLits(0));
     try std.testing.expectError(error.InvalidLiteral, s.addClause(&.{ 1, 0 }));
     try std.testing.expectError(error.VariableLimitExceeded, s.addClause(&.{std.math.minInt(Lit)}));
     try std.testing.expectEqual(SolverResult.sat, try s.solve());

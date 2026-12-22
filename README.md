@@ -8,11 +8,16 @@ A Conflict-Driven Clause Learning (CDCL) Boolean satisfiability solver with Two-
 
 - Conflict-Driven Clause Learning (CDCL): first-UIP (First Unique Implication Point) conflict analysis over the implication graph derives an asserting clause, followed by recursive clause minimization and non-chronological backjumping to the second-highest decision level in the learned clause.
 - Two-Watched-Literals (2WL): boolean constraint propagation watches two literals per clause and keeps a blocker literal in each watcher, so satisfied clauses are skipped without touching clause memory. Backtracking never touches the watch lists.
+- Clause arena: all clauses live back to back in one array of 32-bit words (header, LBD, activity, literals), and a clause reference is an offset into it, so propagation reads a clause's literals with one load and no pointer chase. Deleted learned clauses are compacted away once they make up half of the arena, and watchers and reasons are rewritten to the new offsets.
 - VSIDS branching: variable activities live in a binary max-heap with multiplicative decay and rescaling; the saved phase of each variable is reused on the next decision (phase saving).
 - Luby restarts with a base interval of 100 conflicts.
 - Learned clause management: each learned clause stores its LBD (number of distinct decision levels). When the learned database outgrows its limit, roughly half of the learned clauses are deleted, worst LBD and lowest activity first; binary clauses, glue clauses (LBD <= 2) and clauses that are currently reasons are kept.
 - DRUP proof certificates: every learned clause is logged, every deleted clause is logged as a `d` line, and a refutation ends with the empty clause `0`.
 - DRUP proof checker: a forward RUP checker verifies proofs produced by Tanzanite or any other DRUP emitter.
+
+## Performance
+
+`tanzanite gen php 9` (PHP(10,9), 90 variables, 415 clauses, UNSAT) on an Apple Silicon Mac, ReleaseFast, `--drup` to a file: 148,803 conflicts and about 10 s of CPU time with 0.4.0, against about 15-17 s with 0.3.0 (identical search: same conflicts, same learned clauses, same proof apart from the order of `d` lines within a reduction). Unit propagation is most of that time.
 
 ## DIMACS Standard Compliance
 

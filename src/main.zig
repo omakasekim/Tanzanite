@@ -7,7 +7,7 @@ pub const checker = @import("checker.zig");
 pub const gen = @import("gen.zig");
 pub const auth_contract = @import("auth_contract.zig");
 
-pub const version = "0.3.0";
+pub const version = "0.4.0";
 
 /// Exit codes follow the SAT competition convention for verdicts.
 const exit_sat: u8 = 10;
@@ -719,6 +719,9 @@ test "learned-clause deletion is exercised and logged as DRUP deletions" {
     s.max_learnts = 50; // force frequent reductions
     try std.testing.expectEqual(solver.SolverResult.unsat, try s.solve());
     try std.testing.expect(s.stats.reductions > 0);
+    // Reductions compacted the clause arena and rewrote every reference.
+    try std.testing.expect(s.gc_runs > 0);
+    try s.checkInvariants();
     try std.testing.expect(s.drup_emitter.deletions > 0);
     const r = try checker.checkProof(std.testing.allocator, &f, s.drup_emitter.getProofText());
     try std.testing.expect(r.verified);
@@ -756,6 +759,7 @@ test "budgeted solve returns unknown and can resume" {
     for (f.clauses.items) |c| _ = try s.addClause(c.items);
     try std.testing.expectEqual(solver.Outcome.unknown, try s.solveLimited(10));
     try std.testing.expectEqual(@as(u64, 10), s.stats.conflicts);
+    try s.checkInvariants();
     try std.testing.expectEqual(solver.Outcome.unsat, try s.solveLimited(null));
 }
 
@@ -906,4 +910,34 @@ fn cmdAuthCheck(cli: Cli, args: []const []const u8) !u8 {
         try cli.out.writeByte('\n');
     }
     return if (report.holds) 0 else exit_sat;
+}
+
+test "clause arena stays consistent across reductions, compactions and resumes" {
+    var prng = std.Random.DefaultPrng.init(0xa7e4a);
+    const rand = prng.random();
+    var compactions: u64 = 0;
+    for (0..6) |_| {
+        var f = try gen.randomKSat(std.testing.allocator, 100, 426, 3, rand.int(u64));
+        defer f.deinit();
+        var s = try solver.Solver.init(std.testing.allocator, f.num_vars);
+        defer s.deinit();
+        for (f.clauses.items) |c| _ = try s.addClause(c.items);
+        s.max_learnts = 30;
+        s.restart_base = 4;
+        var outcome: solver.Outcome = .unknown;
+        while (outcome == .unknown) {
+            outcome = try s.solveLimited(25);
+            try s.checkInvariants();
+        }
+        compactions += s.gc_runs;
+        switch (outcome) {
+            .sat => try std.testing.expect(f.isSatisfiedBy(s.model)),
+            .unsat => {
+                const r = try checker.checkProof(std.testing.allocator, &f, s.drup_emitter.getProofText());
+                try std.testing.expect(r.verified);
+            },
+            .unknown => unreachable,
+        }
+    }
+    try std.testing.expect(compactions > 0);
 }
