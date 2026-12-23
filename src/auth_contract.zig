@@ -18,8 +18,12 @@
 
 const std = @import("std");
 const solver_mod = @import("solver.zig");
+const dimacs = solver_mod.dimacs;
 const Lit = solver_mod.Lit;
 const Solver = solver_mod.Solver;
+
+/// Limit on the encoding, about 2 GB of clauses.
+const max_pair_clauses = 50_000_000;
 
 pub const Transition = struct {
     from: u32,
@@ -98,7 +102,11 @@ fn bypassOfLength(
     //   edgeVar(t, e)     = 1 + steps * num_states + steps + t * num_edges + e
     const num_edges: u32 = @intCast(machine.transitions.len);
     const wide_vars = @as(u128, steps) * machine.num_states + steps + @as(u128, max_steps) * num_edges;
-    if (wide_vars > std.math.maxInt(i32)) return error.MachineTooLarge;
+    if (wide_vars > dimacs.max_vars) return error.MachineTooLarge;
+    // "At most one" takes a clause for every pair of states and of edges.
+    const states: u128 = machine.num_states;
+    const pairs = if (max_steps == 0) 0 else max_steps * (states * (states - 1) / 2 + @as(u128, num_edges) * (num_edges -| 1) / 2);
+    if (pairs > max_pair_clauses) return error.MachineTooLarge;
     const total_vars: u32 = @intCast(wide_vars);
 
     var s = try Solver.init(allocator, total_vars);
@@ -294,6 +302,7 @@ test "starting in ALLOW is a bypass and unknown states are errors" {
     defer open.deinit(a);
     try std.testing.expect(!open.holds);
     try std.testing.expectEqualSlices(u32, &[_]u32{0}, open.counterexample);
+    try std.testing.expectError(error.MachineTooLarge, verifyAuthContract(a, .{ .num_states = 60_000, .initial_state = 0, .allow_states = &.{1}, .transitions = &.{.{ .from = 0, .to = 2 }} }, 3));
     try std.testing.expectError(error.StateOutOfRange, verifyAuthContract(a, .{ .num_states = 0, .initial_state = 0, .allow_states = &.{}, .transitions = &.{} }, 3));
     try std.testing.expectError(error.StateOutOfRange, verifyAuthContract(a, .{ .num_states = 2, .initial_state = 0, .allow_states = &.{2}, .transitions = &.{} }, 3));
     try std.testing.expectError(error.StateOutOfRange, verifyAuthContract(a, .{ .num_states = 2, .initial_state = 0, .allow_states = &.{1}, .transitions = &.{.{ .from = 0, .to = 7 }} }, 3));

@@ -23,7 +23,11 @@ pub const DrupEmitter = struct {
         self.buffer.deinit(self.allocator);
     }
 
-    fn appendLits(self: *DrupEmitter, lits: []const Lit) !void {
+    /// Appends a whole line or, when memory runs out, nothing.
+    fn appendLine(self: *DrupEmitter, prefix: []const u8, lits: []const Lit) !void {
+        const start = self.buffer.items.len;
+        errdefer self.buffer.shrinkRetainingCapacity(start);
+        try self.buffer.appendSlice(self.allocator, prefix);
         for (lits) |lit| {
             var buf: [16]u8 = undefined;
             const str = std.fmt.bufPrint(&buf, "{d} ", .{lit}) catch unreachable;
@@ -34,21 +38,33 @@ pub const DrupEmitter = struct {
 
     pub fn emitLearnedClause(self: *DrupEmitter, lits: []const Lit) !void {
         if (!self.enabled) return;
+        try self.appendLine("", lits);
         self.lemmas += 1;
-        try self.appendLits(lits);
     }
 
     pub fn emitDeletion(self: *DrupEmitter, lits: []const Lit) !void {
         if (!self.enabled) return;
+        try self.appendLine("d ", lits);
         self.deletions += 1;
-        try self.buffer.appendSlice(self.allocator, "d ");
-        try self.appendLits(lits);
     }
 
     pub fn emitEmptyClause(self: *DrupEmitter) !void {
         if (!self.enabled) return;
+        try self.appendLine("", &.{});
         self.lemmas += 1;
-        try self.buffer.appendSlice(self.allocator, "0\n");
+    }
+
+    pub const Mark = struct { len: usize, lemmas: u64, deletions: u64 };
+
+    pub fn mark(self: *const DrupEmitter) Mark {
+        return .{ .len = self.buffer.items.len, .lemmas = self.lemmas, .deletions = self.deletions };
+    }
+
+    /// Drops everything logged since `to` was taken.
+    pub fn rewind(self: *DrupEmitter, to: Mark) void {
+        self.buffer.shrinkRetainingCapacity(to.len);
+        self.lemmas = to.lemmas;
+        self.deletions = to.deletions;
     }
 
     pub fn getProofText(self: *const DrupEmitter) []const u8 {

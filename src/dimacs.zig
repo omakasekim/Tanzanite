@@ -7,6 +7,13 @@ pub const Lit = i32;
 /// allocation inside the solver.
 pub const max_vars: u32 = (1 << 26) - 1;
 
+/// Parses a decimal integer. Unlike `std.fmt.parseInt` it does not accept
+/// digit separators, so `1_2` is an error and not the number 12.
+pub fn parseDecimal(comptime T: type, text: []const u8) std.fmt.ParseIntError!T {
+    if (std.mem.indexOfScalar(u8, text, '_') != null) return error.InvalidCharacter;
+    return std.fmt.parseInt(T, text, 10);
+}
+
 pub const ParseError = error{
     InvalidFormat,
     InvalidHeader,
@@ -123,12 +130,12 @@ pub const Formula = struct {
                 const ncls_str = tokens.next() orelse return error.InvalidHeader;
                 if (tokens.next() != null) return error.InvalidHeader;
                 if (nvars_str[0] == '-' or nvars_str[0] == '+') return error.InvalidHeader;
-                const nvars = std.fmt.parseInt(u32, nvars_str, 10) catch |e| switch (e) {
+                const nvars = parseDecimal(u32, nvars_str) catch |e| switch (e) {
                     error.Overflow => return error.VariableLimitExceeded,
                     error.InvalidCharacter => return error.InvalidHeader,
                 };
                 if (nvars > max_vars) return error.VariableLimitExceeded;
-                const ncls = std.fmt.parseInt(u64, ncls_str, 10) catch return error.InvalidHeader;
+                const ncls = parseDecimal(u64, ncls_str) catch return error.InvalidHeader;
                 formula.declared_vars = nvars;
                 formula.declared_clauses = ncls;
                 formula.num_vars = nvars;
@@ -142,7 +149,7 @@ pub const Formula = struct {
 
             var tokens = std.mem.tokenizeAny(u8, trimmed, " \t\r\x0b\x0c");
             while (tokens.next()) |tok| {
-                const lit = std.fmt.parseInt(Lit, tok, 10) catch |e| switch (e) {
+                const lit = parseDecimal(Lit, tok) catch |e| switch (e) {
                     error.Overflow => return error.VariableLimitExceeded,
                     error.InvalidCharacter => return error.InvalidLiteral,
                 };
@@ -178,6 +185,15 @@ pub const Formula = struct {
         }
         diag.line = 0;
         return formula;
+    }
+
+    /// Largest variable that occurs in a clause; 0 without literals.
+    pub fn maxUsedVar(self: *const Formula) u32 {
+        var max: u32 = 0;
+        for (self.clauses.items) |c| {
+            for (c.items) |l| max = @max(max, @abs(l));
+        }
+        return max;
     }
 
     /// Serialize as DIMACS CNF with a header matching the stored clauses.
@@ -244,6 +260,8 @@ test "DIMACS rejects hostile input with line numbers" {
     const Case = struct { text: []const u8, err: ParseError, line: usize };
     const cases = [_]Case{
         .{ .text = "p cnf 2 1\n1 x 0\n", .err = error.InvalidLiteral, .line = 2 },
+        .{ .text = "p cnf 12 1\n1_2 0\n", .err = error.InvalidLiteral, .line = 2 },
+        .{ .text = "p cnf 1_2 1\n1 0\n", .err = error.InvalidHeader, .line = 1 },
         .{ .text = "p cnf 2 1\n-2147483648 0\n", .err = error.VariableLimitExceeded, .line = 2 },
         .{ .text = "p cnf 2 1\n99999999999 0\n", .err = error.VariableLimitExceeded, .line = 2 },
         .{ .text = "p cnf 4000000000 1\n1 0\n", .err = error.VariableLimitExceeded, .line = 1 },

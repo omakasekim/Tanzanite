@@ -25,18 +25,35 @@ const Cli = struct {
     err: *std.Io.Writer,
 };
 
-pub fn main(init: std.process.Init) !u8 {
-    const gpa = init.gpa;
+pub fn main(init: std.process.Init) u8 {
     const io = init.io;
 
     var out_buf: [64 * 1024]u8 = undefined;
     var out_file = std.Io.File.stdout().writerStreaming(io, &out_buf);
     var err_buf: [4096]u8 = undefined;
     var err_file = std.Io.File.stderr().writerStreaming(io, &err_buf);
-    const cli = Cli{ .io = io, .gpa = gpa, .out = &out_file.interface, .err = &err_file.interface };
-    defer cli.out.flush() catch {};
+    const cli = Cli{ .io = io, .gpa = init.gpa, .out = &out_file.interface, .err = &err_file.interface };
     defer cli.err.flush() catch {};
 
+    // Every failure ends with the code for errors: 1 would read as a rejected
+    // proof, and a verdict nobody could read is not a verdict.
+    const code = run(cli, init) catch |e| {
+        cli.err.print("error: {s}\n", .{switch (e) {
+            error.OutOfMemory => "out of memory",
+            error.WriteFailed => "cannot write the output",
+            else => @errorName(e),
+        }}) catch {};
+        return exit_usage;
+    };
+    cli.out.flush() catch {
+        cli.err.writeAll("error: cannot write the output\n") catch {};
+        return exit_usage;
+    };
+    return code;
+}
+
+fn run(cli: Cli, init: std.process.Init) !u8 {
+    const gpa = cli.gpa;
     var args_list: std.ArrayList([]const u8) = .empty;
     defer args_list.deinit(gpa);
     var it = init.minimal.args.iterate();
@@ -144,6 +161,7 @@ fn warnings(diag: dimacs.Diagnostics, buf: *[4][]const u8) [][]const u8 {
 }
 
 fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
+    const is_text = std.unicode.utf8ValidateSlice(s);
     try w.writeByte('"');
     for (s) |c| {
         switch (c) {
@@ -153,7 +171,7 @@ fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
             '\r' => try w.writeAll("\\r"),
             '\t' => try w.writeAll("\\t"),
             0...8, 11, 12, 14...0x1f, 0x7f => try w.print("\\u{x:0>4}", .{c}),
-            else => try w.writeByte(c),
+            else => if (c < 0x80 or is_text) try w.writeByte(c) else try w.print("\\u{x:0>4}", .{c}),
         }
     }
     try w.writeByte('"');
@@ -169,10 +187,27 @@ fn parseCount(cli: Cli, flag: []const u8, value: ?[]const u8) ?u64 {
         cli.err.print("error: {s} requires a value\n", .{flag}) catch {};
         return null;
     };
-    return std.fmt.parseInt(u64, v, 10) catch {
+    return dimacs.parseDecimal(u64, v) catch {
         cli.err.print("error: invalid value for {s}: '{s}'\n", .{ flag, v }) catch {};
         return null;
     };
+}
+
+fn sameFile(cli: Cli, a: []const u8, b: []const u8) bool {
+    if (eql(a, "-")) return false;
+    const cwd = std.Io.Dir.cwd();
+    const sa = cwd.statFile(cli.io, a, .{}) catch return false;
+    const sb = cwd.statFile(cli.io, b, .{}) catch return false;
+    if (sa.inode != sb.inode) return false;
+    // Inode numbers are unique within one file system only.
+    return sa.size == sb.size and sa.mtime.nanoseconds == sb.mtime.nanoseconds;
+}
+
+/// Variables the header declares but no clause uses are not in the solver;
+/// any value will do for them.
+fn modelLiteral(s: *const solver.Solver, v: usize) i64 {
+    const lit: i64 = @intCast(v);
+    return if (v < s.model.len and s.model[v] > 0) lit else -lit;
 }
 
 fn cmdSolve(cli: Cli, args: []const []const u8) !u8 {
@@ -190,6 +225,10 @@ fn cmdSolve(cli: Cli, args: []const []const u8) !u8 {
             i += 1;
             if (i >= args.len) {
                 try cli.err.writeAll("error: --drup requires a file path\n");
+                return exit_usage;
+            }
+            if (std.mem.startsWith(u8, args[i], "-")) {
+                try cli.err.print("error: --drup requires a file path, not '{s}'\n", .{args[i]});
                 return exit_usage;
             }
             drup_path = args[i];
@@ -217,6 +256,13 @@ fn cmdSolve(cli: Cli, args: []const []const u8) !u8 {
         return exit_usage;
     };
 
+    if (drup_path) |dp| {
+        if (sameFile(cli, path, dp)) {
+            try cli.err.print("error: the proof would overwrite the formula '{s}'\n", .{path});
+            return exit_usage;
+        }
+    }
+
     const start = std.Io.Timestamp.now(cli.io, .awake);
     var diag: dimacs.Diagnostics = .{};
     var formula = loadFormula(cli, path, strict, &diag) orelse return exit_usage;
@@ -225,7 +271,7 @@ fn cmdSolve(cli: Cli, args: []const []const u8) !u8 {
     const warns = warnings(diag, &warn_buf);
     if (!json) for (warns) |w| try cli.err.print("c warning: {s}\n", .{w});
 
-    var s = try solver.Solver.init(cli.gpa, formula.num_vars);
+    var s = try solver.Solver.init(cli.gpa, formula.maxUsedVar());
     defer s.deinit();
     s.drup_emitter.enabled = drup_path != null or verify;
     for (formula.clauses.items) |c| {
@@ -279,7 +325,7 @@ fn cmdSolve(cli: Cli, args: []const []const u8) !u8 {
             try w.print(",\"model_verified\":{},\"model\":[", .{model_ok});
             for (1..formula.num_vars + 1) |v| {
                 if (v > 1) try w.writeByte(',');
-                const lit: i64 = if (s.model[v] >= 0) @intCast(v) else -@as(i64, @intCast(v));
+                const lit = modelLiteral(&s, v);
                 try w.print("{d}", .{lit});
             }
             try w.writeByte(']');
@@ -309,7 +355,7 @@ fn cmdSolve(cli: Cli, args: []const []const u8) !u8 {
             .sat => {
                 try w.writeAll("s SATISFIABLE\nv");
                 for (1..formula.num_vars + 1) |v| {
-                    const lit: i64 = if (s.model[v] >= 0) @intCast(v) else -@as(i64, @intCast(v));
+                    const lit = modelLiteral(&s, v);
                     try w.print(" {d}", .{lit});
                 }
                 try w.writeAll(" 0\n");
@@ -382,6 +428,8 @@ fn cmdCheck(cli: Cli, args: []const []const u8) !u8 {
     var diag: dimacs.Diagnostics = .{};
     var formula = loadFormula(cli, paths[0], strict, &diag) orelse return exit_usage;
     defer formula.deinit();
+    var warn_buf: [4][]const u8 = undefined;
+    for (warnings(diag, &warn_buf)) |w| try cli.err.print("c warning: {s}\n", .{w});
     const proof = readInput(cli, paths[1]) catch |e| {
         try cli.err.print("error: cannot read '{s}': {t}\n", .{ paths[1], e });
         return exit_usage;
@@ -792,6 +840,41 @@ test "C-ABI round trip" {
     try std.testing.expectEqualStrings(version, std.mem.span(tanzanite_version()));
 }
 
+/// Reads the lines of an auth-check spec and reports errors with their line.
+const SpecReader = struct {
+    cli: Cli,
+    lines: std.mem.SplitIterator(u8, .scalar),
+    tokens: std.mem.TokenIterator(u8, .any) = undefined,
+    line: usize = 0,
+
+    /// First word of the next line that is neither empty nor a comment.
+    fn next(self: *SpecReader) ?[]const u8 {
+        while (self.lines.next()) |raw_line| {
+            self.line += 1;
+            self.tokens = std.mem.tokenizeAny(u8, raw_line, " \t\r");
+            const word = self.tokens.next() orelse continue;
+            if (word[0] != '#') return word;
+        }
+        return null;
+    }
+
+    fn number(self: *SpecReader) !?u32 {
+        const word = self.tokens.next() orelse {
+            _ = try self.fail("a state number is missing", .{});
+            return null;
+        };
+        return dimacs.parseDecimal(u32, word) catch {
+            _ = try self.fail("invalid number '{s}'", .{word});
+            return null;
+        };
+    }
+
+    fn fail(self: *SpecReader, comptime fmt: []const u8, args: anytype) !u8 {
+        try self.cli.err.print("auth-check: line {d}: " ++ fmt ++ "\n", .{self.line} ++ args);
+        return exit_usage;
+    }
+};
+
 fn cmdAuthCheck(cli: Cli, args: []const []const u8) !u8 {
     var path: ?[]const u8 = null;
     var max_steps: u32 = 8;
@@ -807,10 +890,13 @@ fn cmdAuthCheck(cli: Cli, args: []const []const u8) !u8 {
                 try cli.err.writeAll("auth-check: --steps requires an integer\n");
                 return exit_usage;
             }
-            max_steps = std.fmt.parseInt(u32, args[i], 10) catch {
+            max_steps = dimacs.parseDecimal(u32, args[i]) catch {
                 try cli.err.writeAll("auth-check: invalid --steps value\n");
                 return exit_usage;
             };
+        } else if (a.len > 1 and a[0] == '-') {
+            try cli.err.print("auth-check: unknown option '{s}'\n", .{a});
+            return exit_usage;
         } else if (path == null) {
             path = a;
         } else {
@@ -836,45 +922,44 @@ fn cmdAuthCheck(cli: Cli, args: []const []const u8) !u8 {
     var transitions: std.ArrayList(auth_contract.Transition) = .empty;
     defer transitions.deinit(cli.gpa);
 
-    var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        var tok = std.mem.tokenizeAny(u8, line, " \t");
-        const kw = tok.next() orelse continue;
+    var spec = SpecReader{ .cli = cli, .lines = std.mem.splitScalar(u8, raw, '\n') };
+    var has_init = false;
+    while (spec.next()) |kw| {
         if (eql(kw, "states")) {
-            const v = tok.next() orelse return exit_usage;
-            num_states = std.fmt.parseInt(u32, v, 10) catch return exit_usage;
+            if (num_states != 0) return spec.fail("'states' is given twice", .{});
+            num_states = try spec.number() orelse return exit_usage;
+            if (num_states == 0) return spec.fail("a machine needs at least one state", .{});
         } else if (eql(kw, "init")) {
-            const v = tok.next() orelse return exit_usage;
-            init_state = std.fmt.parseInt(u32, v, 10) catch return exit_usage;
+            if (has_init) return spec.fail("'init' is given twice", .{});
+            has_init = true;
+            init_state = try spec.number() orelse return exit_usage;
         } else if (eql(kw, "allow")) {
-            while (tok.next()) |v| {
-                const st = std.fmt.parseInt(u32, v, 10) catch return exit_usage;
-                try allow.append(cli.gpa, st);
+            try allow.append(cli.gpa, try spec.number() orelse return exit_usage);
+            while (spec.tokens.peek() != null) {
+                try allow.append(cli.gpa, try spec.number() orelse return exit_usage);
             }
         } else if (eql(kw, "edge")) {
-            const fs = tok.next() orelse return exit_usage;
-            const ts = tok.next() orelse return exit_usage;
-            const flag = tok.next();
-            const from = std.fmt.parseInt(u32, fs, 10) catch return exit_usage;
-            const to = std.fmt.parseInt(u32, ts, 10) catch return exit_usage;
-            if (flag) |fl| {
-                if (!eql(fl, "proof")) {
-                    try cli.err.print("auth-check: unknown edge flag '{s}' (only 'proof' is allowed)\n", .{fl});
-                    return exit_usage;
-                }
+            const from = try spec.number() orelse return exit_usage;
+            const to = try spec.number() orelse return exit_usage;
+            var proof = false;
+            if (spec.tokens.next()) |flag| {
+                if (!eql(flag, "proof")) return spec.fail("unknown edge flag '{s}' (only 'proof' is allowed)", .{flag});
+                proof = true;
             }
-            const proof = flag != null;
             try transitions.append(cli.gpa, .{ .from = from, .to = to, .establishes_proof = proof });
         } else {
-            try cli.err.print("auth-check: unknown directive '{s}'\n", .{kw});
-            return exit_usage;
+            return spec.fail("unknown directive '{s}'", .{kw});
         }
+        if (spec.tokens.next()) |extra| return spec.fail("unexpected '{s}'", .{extra});
     }
 
     if (num_states == 0) {
         try cli.err.writeAll("auth-check: spec must define 'states <N>'\n");
+        return exit_usage;
+    }
+    // Without a goal every machine would "hold".
+    if (allow.items.len == 0) {
+        try cli.err.writeAll("auth-check: spec must name at least one 'allow' state\n");
         return exit_usage;
     }
 
@@ -886,6 +971,10 @@ fn cmdAuthCheck(cli: Cli, args: []const []const u8) !u8 {
     }, max_steps) catch |err| switch (err) {
         error.StateOutOfRange => {
             try cli.err.print("auth-check: a state number is outside 0..{d}\n", .{num_states - 1});
+            return exit_usage;
+        },
+        error.MachineTooLarge => {
+            try cli.err.writeAll("auth-check: the state machine is too large for this check\n");
             return exit_usage;
         },
         else => return err,
@@ -940,4 +1029,64 @@ test "clause arena stays consistent across reductions, compactions and resumes" 
         }
     }
     try std.testing.expect(compactions > 0);
+}
+
+test "running out of memory anywhere leaves a solver that still answers correctly" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x00f);
+    const rand = prng.random();
+    var failures: usize = 0;
+    var unsat: usize = 0;
+    for (0..60) |_| {
+        var f = try gen.randomKSat(gpa, 12, 56, 3, rand.int(u64));
+        defer f.deinit();
+        const expected = bruteForceSat(&f);
+        if (!expected) unsat += 1;
+
+        // Fail an allocation, repeat the call that reported it, and go on
+        // until the next failure.
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = rand.uintLessThan(usize, 60) });
+        const never = std.math.maxInt(usize);
+        var s = while (true) {
+            break solver.Solver.init(failing.allocator(), 0) catch {
+                failing.fail_index = never;
+                continue;
+            };
+        } else unreachable;
+        defer s.deinit();
+        s.restart_base = 3;
+        s.max_learnts = 5;
+        for (f.clauses.items) |c| {
+            const ok = s.addClause(c.items) catch retry: {
+                failures += 1;
+                failing.fail_index = never;
+                const again = try s.addClause(c.items);
+                failing.fail_index = failing.alloc_index + rand.uintLessThan(usize, 30);
+                break :retry again;
+            };
+            if (!ok) break;
+        }
+        const outcome = while (true) {
+            failing.fail_index = failing.alloc_index + rand.uintLessThan(usize, 12);
+            break s.solveLimited(null) catch {
+                failures += 1;
+                failing.fail_index = never;
+                try s.checkInvariants();
+                // Some progress without failures, so that the loop ends.
+                const o = try s.solveLimited(1);
+                if (o != .unknown) break o;
+                continue;
+            };
+        } else unreachable;
+        failing.fail_index = never;
+        try s.checkInvariants();
+        try std.testing.expectEqual(expected, outcome == .sat);
+        if (expected) {
+            try std.testing.expect(f.isSatisfiedBy(s.model));
+        } else {
+            const r = try checker.checkProof(gpa, &f, s.drup_emitter.getProofText());
+            try std.testing.expect(r.verified);
+        }
+    }
+    try std.testing.expect(failures > 100 and unsat > 10 and unsat < 50);
 }

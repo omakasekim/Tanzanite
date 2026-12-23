@@ -210,10 +210,11 @@ pub const Checker = struct {
         const a = self.allocator;
         const sorted = self.scratch.items;
         const h = hashLits(sorted);
+        if (self.clauses.items.len >= std.math.maxInt(u32)) return error.OutOfMemory;
+        try self.clauses.ensureUnusedCapacity(a, 1);
         const copy = try a.dupe(Lit, sorted);
-        errdefer a.free(copy);
         const cref: u32 = @intCast(self.clauses.items.len);
-        try self.clauses.append(a, .{ .lits = copy, .hash = h });
+        self.clauses.appendAssumeCapacity(.{ .lits = copy, .hash = h }); // owns `copy` from here on
         const gop = try self.index.getOrPut(a, h);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.append(a, cref);
@@ -263,14 +264,11 @@ pub const Checker = struct {
         for (bucket.items, 0..) |cref, pos| {
             const c = &self.clauses.items[cref];
             if (c.deleted or c.lits.len != key.len) continue;
-            var same = true;
-            for (key) |l| {
-                if (std.mem.indexOfScalar(Lit, c.lits, l) == null) {
-                    same = false;
-                    break;
-                }
-            }
-            if (!same) continue;
+            // Propagation moves literals around, so compare sorted copies.
+            const sorted = try self.allocator.dupe(Lit, c.lits);
+            defer self.allocator.free(sorted);
+            std.mem.sortUnstable(Lit, sorted, {}, litOrder);
+            if (!std.mem.eql(Lit, sorted, key)) continue;
             if (c.lits.len > 0) {
                 const v: usize = @abs(c.lits[0]);
                 if (self.reasons.items[v] == cref and self.value(c.lits[0]) == 1) return .ignored_reason;
@@ -306,7 +304,7 @@ pub const Checker = struct {
 pub fn checkProof(allocator: std.mem.Allocator, formula: *const dimacs.Formula, proof: []const u8) !CheckResult {
     var ck = Checker.init(allocator);
     defer ck.deinit();
-    try ck.ensureVars(formula.num_vars);
+    try ck.ensureVars(formula.maxUsedVar());
     for (formula.clauses.items) |c| try ck.addClause(c.items);
 
     var result = CheckResult{};
@@ -334,7 +332,7 @@ pub fn checkProof(allocator: std.mem.Allocator, formula: *const dimacs.Formula, 
                     continue;
                 }
             }
-            const lit = std.fmt.parseInt(Lit, tok, 10) catch {
+            const lit = dimacs.parseDecimal(Lit, tok) catch {
                 result.failure = .malformed_proof;
                 result.failure_line = line_no;
                 break :outer;
@@ -441,4 +439,15 @@ test "checker: formula with an empty clause needs only the empty lemma" {
     defer f.deinit();
     const r = try checkProof(std.testing.allocator, &f, "");
     try std.testing.expect(r.verified);
+}
+
+fn checkForLeaks(a: std.mem.Allocator, f: *const dimacs.Formula, proof: []const u8) !void {
+    const r = try checkProof(a, f, proof);
+    try std.testing.expect(r.verified);
+}
+
+test "checker frees everything when any allocation fails" {
+    var f = try parse(xor2);
+    defer f.deinit();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkForLeaks, .{ &f, "3 1 0\nd 1 3 0\n1 0\n0\n" });
 }

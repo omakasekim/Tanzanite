@@ -145,19 +145,26 @@ pub const Solver = struct {
     }
 
     fn growSlice(a: std.mem.Allocator, comptime T: type, old: []T, n: usize, fill: T) ![]T {
+        if (old.len >= n) return old;
         const new = try a.realloc(old, n);
         if (new.len > old.len) @memset(new[old.len..], fill);
         return new;
     }
 
     /// Grow every per-variable structure so that variables 1..n are valid.
+    /// When memory runs out some arrays may already be longer; `num_vars`
+    /// stays as it was and a later call completes the growth.
     pub fn ensureVars(self: *Solver, n: u32) !void {
-        if (n <= self.num_vars and self.assigns.len != 0) return;
+        if (n <= self.num_vars and self.watches.len != 0) return;
         if (n > dimacs.max_vars) return error.VariableLimitExceeded;
         const a = self.allocator;
-        const total: usize = @as(usize, n) + 1;
-        const old_total = self.assigns.len;
-        if (total <= old_total) return;
+        // Grow by half at least, so that adding variables one at a time does
+        // not copy every array each time.
+        const needed = @as(usize, n) + 1;
+        const total: usize = if (self.watches.len >= needed * 2)
+            self.watches.len / 2 // the watch lists grow last
+        else
+            @max(needed, @min(needed + needed / 2, @as(usize, dimacs.max_vars) + 1) * @intFromBool(self.num_vars > 0));
 
         self.assigns = try growSlice(a, i8, self.assigns, total, 0);
         self.levels = try growSlice(a, u32, self.levels, total, 0);
@@ -170,9 +177,11 @@ pub const Solver = struct {
         self.level_stamp = try growSlice(a, u64, self.level_stamp, total, 0);
 
         const old_lits = self.watches.len;
-        const new_watches = try a.realloc(self.watches, total * 2);
-        for (new_watches[old_lits..]) |*w| w.* = .empty;
-        self.watches = new_watches;
+        if (old_lits < total * 2) {
+            const new_watches = try a.realloc(self.watches, total * 2);
+            for (new_watches[old_lits..]) |*w| w.* = .empty;
+            self.watches = new_watches;
+        }
 
         // The trail never holds more than one entry per variable, so reserving
         // here lets assignLit append without a fallible allocation.
@@ -180,8 +189,7 @@ pub const Solver = struct {
         try self.trail_lim.ensureTotalCapacity(a, total);
         try self.heap.ensureTotalCapacity(a, total);
 
-        const first_new: usize = if (old_total == 0) 1 else old_total;
-        for (first_new..total) |v| self.heapInsert(@intCast(v));
+        for (self.num_vars + 1..@as(usize, n) + 1) |v| self.heapInsert(@intCast(v));
         self.num_vars = n;
     }
 
@@ -419,6 +427,7 @@ pub const Solver = struct {
     /// at decision level 0 (for instance an empty clause or a contradicting
     /// unit). Variables above the current count are created on demand.
     /// Duplicate literals are merged and tautologies are dropped.
+    /// On an error the clause was not added and the solver can still be used.
     pub fn addClause(self: *Solver, lits: []const Lit) !bool {
         if (!self.ok) return false;
         self.cancelUntil(0);
@@ -457,19 +466,27 @@ pub const Solver = struct {
         }
         buf.shrinkRetainingCapacity(j);
 
+        const proof_mark = self.drup_emitter.mark();
+        errdefer self.drup_emitter.rewind(proof_mark);
         if (removed_false and buf.items.len > 0) try self.drup_emitter.emitLearnedClause(buf.items);
 
         switch (buf.items.len) {
             0 => {
-                self.ok = false;
                 try self.drup_emitter.emitEmptyClause();
+                self.ok = false;
                 return false;
             },
             1 => {
+                const trail_mark = self.trail.items.len;
+                const qhead_mark = self.qhead;
+                errdefer {
+                    self.undoTrail(trail_mark);
+                    self.qhead = qhead_mark;
+                }
                 self.assignLit(buf.items[0], no_reason);
                 if (try self.propagate() != null) {
-                    self.ok = false;
                     try self.drup_emitter.emitEmptyClause();
+                    self.ok = false;
                     return false;
                 }
                 return true;
@@ -502,6 +519,8 @@ pub const Solver = struct {
         while (self.qhead < self.trail.items.len) {
             const p = self.trail.items[self.qhead];
             self.qhead += 1;
+            // Out of memory half way through: visit this literal again.
+            errdefer self.qhead -= 1;
             self.stats.propagations += 1;
             const false_lit = -p;
             const ws = &self.watches[toLitIdx(false_lit)];
@@ -571,6 +590,12 @@ pub const Solver = struct {
     fn cancelUntil(self: *Solver, level: u32) void {
         if (self.decisionLevel() <= level) return;
         const target = self.trail_lim.items[level];
+        self.undoTrail(target);
+        self.trail_lim.shrinkRetainingCapacity(level);
+        self.qhead = target;
+    }
+
+    fn undoTrail(self: *Solver, target: usize) void {
         var idx = self.trail.items.len;
         while (idx > target) {
             idx -= 1;
@@ -582,8 +607,6 @@ pub const Solver = struct {
             self.heapInsert(@intCast(v));
         }
         self.trail.shrinkRetainingCapacity(target);
-        self.trail_lim.shrinkRetainingCapacity(level);
-        self.qhead = target;
     }
 
     // ------------------------------------------------------------ analysis
@@ -733,14 +756,15 @@ pub const Solver = struct {
 
         const limit = cands.items.len / 2;
         var removed: usize = 0;
-        for (cands.items[0..limit]) |cref| {
+        const emit_error: ?anyerror = for (cands.items[0..limit]) |cref| {
             if (self.clauseLbd(cref) <= 2 or self.clauseSize(cref) <= 2 or self.isLocked(cref)) continue;
-            try self.drup_emitter.emitDeletion(self.clauseLits(cref));
+            self.drup_emitter.emitDeletion(self.clauseLits(cref)) catch |err| break err;
             self.arena.items[cref] = @bitCast(self.header(cref) | flag_deleted);
             self.wasted += hdr_words + self.clauseSize(cref);
             removed += 1;
-        }
-        if (removed == 0) return;
+        } else null;
+        // Clauses marked so far must leave the watch lists in any case.
+        if (removed == 0) return if (emit_error != null) error.OutOfMemory;
 
         for (self.watches) |*ws| {
             var j: usize = 0;
@@ -752,10 +776,11 @@ pub const Solver = struct {
             }
             ws.shrinkRetainingCapacity(j);
         }
-        if (self.wasted * 2 > self.arena.items.len) try self.collectGarbage();
         self.num_learnts -= removed;
         self.stats.deleted_clauses += removed;
         self.stats.reductions += 1;
+        if (emit_error != null) return error.OutOfMemory;
+        if (self.wasted * 2 > self.arena.items.len) try self.collectGarbage();
     }
 
     fn pickBranchLit(self: *Solver) ?Lit {
@@ -841,11 +866,18 @@ pub const Solver = struct {
     }
 
     /// Solve with an optional conflict budget. Returns `.unknown` when the
-    /// budget is exhausted before a verdict; the solver can be resumed.
+    /// budget is exhausted before a verdict; the solver can be resumed. It
+    /// can also be resumed after `error.OutOfMemory`.
     pub fn solveLimited(self: *Solver, max_conflicts: ?u64) !Outcome {
         self.has_model = false;
         if (!self.ok) return .unsat;
         self.cancelUntil(0);
+        errdefer {
+            // An interrupted conflict analysis leaves marks behind that would
+            // make the next learned clause too short, and so unsound.
+            @memset(self.seen, false);
+            self.cancelUntil(0);
+        }
         if (try self.propagate() != null) {
             self.ok = false;
             try self.drup_emitter.emitEmptyClause();
@@ -970,4 +1002,16 @@ test "incremental: clauses added after SAT are honoured" {
 test "Luby sequence" {
     const expected = [_]f64{ 1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8 };
     for (expected, 0..) |e, i| try std.testing.expectEqual(e, Solver.luby(2.0, i));
+}
+
+test "adding variables one at a time grows the arrays geometrically" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var s = try Solver.init(failing.allocator(), 0);
+    defer s.deinit();
+    for (1..20_001) |v| {
+        const l: Lit = @intCast(v);
+        _ = try s.addClause(&.{ l, -l });
+    }
+    try std.testing.expectEqual(@as(u32, 20_000), s.num_vars);
+    try std.testing.expect(failing.allocated_bytes < 20_000 * 1000);
 }
