@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- After running out of memory during conflict analysis (`-2` from the C functions), a repeated solve could learn clauses that do not follow and answer UNSAT for a satisfiable formula. Marks are now cleared, unit propagation continues where it stopped, half-written proof lines are removed, and a failed `addClause` adds nothing.
+- Growing the variables could fail half way and leave arrays of different lengths, which the next clause indexed past their end.
+- The proof checker freed a clause twice when an allocation failed.
+- `--drup` with the path of the formula replaced the formula by its proof. `--drup --verify` wrote a file named `--verify`.
+- `1_2` in a formula or proof was read as 12.
+- `auth-check` reported HOLDS for a spec without any `allow` state, exited without a message for most malformed lines, ignored surplus words, and ran out of memory for machines with very many states.
+- Running out of memory, a machine that is too large and failed output exited with 1, the code of a rejected proof, or with the verdict although nothing was written. They exit with 2.
+- `check` did not show the warnings about the formula that `solve` shows.
+
+### Changed
+- Adding variables one at a time no longer copies every array each time, and variables that only the header declares take no memory in the solver (`p cnf 67108863 1` with one used variable: 970 MB -> 2 MB).
+- The search is unchanged: `gen php 9` gives the same proof, byte for byte.
+
+### Added
+- Tests that fail allocations at random points and compare the final answer with brute force, and one that fails every allocation of the checker.
+
 ## [0.4.0] - 2026-12-22
 
 ### Changed
