@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.4.1] - 2026-12-24
 
 ### Fixed
 - After running out of memory during conflict analysis (`-2` from the C functions), a repeated solve could learn clauses that do not follow and answer UNSAT for a satisfiable formula. Marks are now cleared, unit propagation continues where it stopped, half-written proof lines are removed, and a failed `addClause` adds nothing.
