@@ -11,6 +11,8 @@ pub const DrupEmitter = struct {
     enabled: bool = true,
     lemmas: u64 = 0,
     deletions: u64 = 0,
+    /// True once the empty clause was logged, or skipped while disabled.
+    complete: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) DrupEmitter {
         return .{
@@ -49,9 +51,11 @@ pub const DrupEmitter = struct {
     }
 
     pub fn emitEmptyClause(self: *DrupEmitter) !void {
-        if (!self.enabled) return;
-        try self.appendLine("", &.{});
-        self.lemmas += 1;
+        if (self.enabled) {
+            try self.appendLine("", &.{});
+            self.lemmas += 1;
+        }
+        self.complete = true;
     }
 
     pub const Mark = struct { len: usize, lemmas: u64, deletions: u64 };

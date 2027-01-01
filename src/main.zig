@@ -1090,3 +1090,31 @@ test "running out of memory anywhere leaves a solver that still answers correctl
     }
     try std.testing.expect(failures > 100 and unsat > 10 and unsat < 50);
 }
+
+test "a repeated solve after running out of memory still ends the proof with the empty clause" {
+    const gpa = std.testing.allocator;
+    var unsat_after_failure: usize = 0;
+    for (0..40) |fail_index| {
+        // With different sizes to start from, the log has to grow at different
+        // lines, the last one among them.
+        for (1..20) |padding| {
+            var failing = std.testing.FailingAllocator.init(gpa, .{});
+            var s = try solver.Solver.init(failing.allocator(), 2);
+            defer s.deinit();
+            for ([_][2]i32{ .{ 1, 2 }, .{ 1, -2 }, .{ -1, 2 }, .{ -1, -2 } }) |c| _ = try s.addClause(&c);
+            s.drup_emitter.buffer.shrinkAndFree(failing.allocator(), 0);
+            try s.drup_emitter.buffer.ensureTotalCapacityPrecise(failing.allocator(), padding);
+            failing.fail_index = failing.alloc_index + fail_index;
+            failing.resize_fail_index = failing.resize_index;
+            const first = s.solveLimited(null) catch null;
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+            try std.testing.expectEqual(solver.Outcome.unsat, try s.solveLimited(null));
+            if (first == null) unsat_after_failure += 1;
+            const proof = s.drup_emitter.getProofText();
+            try std.testing.expect(std.mem.endsWith(u8, proof, "\n0\n"));
+            try std.testing.expectEqual(1, std.mem.count(u8, proof, "\n0\n"));
+        }
+    }
+    try std.testing.expect(unsat_after_failure > 0);
+}

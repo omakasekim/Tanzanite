@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- When memory ran out just as the last line of a proof was written (`-2` from the C functions), a repeated solve answered
+  UNSAT but the proof stayed without its final empty clause `0`.
+
 ## [0.4.1] - 2026-12-24
 
 ### Fixed

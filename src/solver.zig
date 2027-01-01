@@ -870,7 +870,11 @@ pub const Solver = struct {
     /// can also be resumed after `error.OutOfMemory`.
     pub fn solveLimited(self: *Solver, max_conflicts: ?u64) !Outcome {
         self.has_model = false;
-        if (!self.ok) return .unsat;
+        if (!self.ok) {
+            // Memory may have run out just before the last line of the proof.
+            if (!self.drup_emitter.complete) try self.drup_emitter.emitEmptyClause();
+            return .unsat;
+        }
         self.cancelUntil(0);
         errdefer {
             // An interrupted conflict analysis leaves marks behind that would
