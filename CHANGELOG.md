@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.4.2] - 2027-01-02
 
 ### Fixed
 - When memory ran out just as the last line of a proof was written (`-2` from the C functions), a repeated solve answered

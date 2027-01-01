@@ -70,7 +70,7 @@ tanzanite solve php6.cnf --drup proof.drup --verify
 ```
 
 ```
-c Tanzanite v0.4.1
+c Tanzanite v0.4.2
 c variables 42 clauses 133
 c decisions 926 propagations 10415 conflicts 788 restarts 5
 c learned 784 (units 3) minimized-literals 1563 deleted 0
@@ -101,7 +101,7 @@ tanzanite check php6.cnf proof.drup --json
 ```
 
 ```json
-{"version":"0.4.1","formula":"php6.cnf","proof":"proof.drup","verified":true,"failure":"none","failure_line":0,"lemmas":788,"deletions":0,"ignored_deletions":0,"missing_deletions":0,"propagations":21469,"time_ms":4.652}
+{"version":"0.4.2","formula":"php6.cnf","proof":"proof.drup","verified":true,"failure":"none","failure_line":0,"lemmas":788,"deletions":0,"ignored_deletions":0,"missing_deletions":0,"propagations":21469,"time_ms":4.652}
 ```
 
 `solve --json` prints one object with `result`, `variables`, `clauses`, `warnings`, the `model` and `model_verified` on SAT, a `proof` object on UNSAT when `--drup` or `--verify` is given, `stats` (decisions, propagations, conflicts, restarts, learned clauses and units, minimized literals, deleted clauses, reductions) and `time_ms`.
@@ -115,7 +115,7 @@ tanzanite gen random 100 426 --seed 7 | tanzanite solve - --json --max-conflicts
 ```
 
 ```json
-{"version":"0.4.1","file":"-","result":"UNKNOWN","variables":100,"clauses":426,"warnings":[],"stats":{"decisions":62,"propagations":1173,"conflicts":50,"restarts":0,"learned_clauses":50,"learned_units":0,"minimized_literals":70,"deleted_clauses":0,"reductions":0},"time_ms":0.580}
+{"version":"0.4.2","file":"-","result":"UNKNOWN","variables":100,"clauses":426,"warnings":[],"stats":{"decisions":62,"propagations":1173,"conflicts":50,"restarts":0,"learned_clauses":50,"learned_units":0,"minimized_literals":70,"deleted_clauses":0,"reductions":0},"time_ms":0.580}
 ```
 
 ### Benchmark generators

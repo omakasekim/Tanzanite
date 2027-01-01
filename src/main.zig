@@ -7,7 +7,7 @@ pub const checker = @import("checker.zig");
 pub const gen = @import("gen.zig");
 pub const auth_contract = @import("auth_contract.zig");
 
-pub const version = "0.4.1";
+pub const version = "0.4.2";
 
 /// Exit codes follow the SAT competition convention for verdicts.
 const exit_sat: u8 = 10;
